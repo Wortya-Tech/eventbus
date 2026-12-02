@@ -77,8 +77,11 @@ npm run coverage
 ### Key Patterns
 
 - **WeakMap close tracking**: `intentionalCloseMap` and `intentionalChannelCloseMap` distinguish intentional vs unintentional channel/connection closes to prevent reconnection loops
-- **Exponential backoff**: `initialReconnectDelay * 2^(attempt - 1)` for both channel and connection reconnection
+- **Unlimited reconnection with capped backoff**: both channel and connection reconnection retry indefinitely (never "give up"); delay is `min(initialReconnectDelay * 2^(attempt - 1), 60000)`. `maxConnectionRetries` is deprecated and ignored
+- **Single-flight `ConnectionProvider`**: concurrent `create()` calls share one connection attempt; the cached connection is invalidated as soon as the broker closes it (close/error listeners), and connects negotiate a `heartbeat` (default 30s, injected as a URL query parameter)
+- **Consumer self-healing**: the consumer is re-registered after channel reconnection and after `ensureChannel()` recreates a channel; an optional watchdog (`consumerCheckIntervalMs`, default off) re-registers the consumer when `checkQueue` reports `consumerCount === 0`
 - **`connectionProvider` callback**: allows injecting external connection sources (e.g., `ConnectionProvider.create`) for `ensureChannel`
+- **`isHealthy()`**: public check of connection and channel state for application-level health checks
 - **Promise.allSettled**: all registered handlers execute for every message; individual failures don't block others
 
 ### Testing

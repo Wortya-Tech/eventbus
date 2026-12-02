@@ -61,8 +61,11 @@ new EventBusService(
   logger?: Logger,           // default: silent pino
   maxRetries?: number,        // default: 3
   retryDelay?: number,        // default: 5000ms
-  maxConnectionRetries?: number,      // default: 10
+  maxConnectionRetries?: number,      // deprecated, ignored: reconnection is unlimited
   initialReconnectDelay?: number,     // default: 1000ms
+  prefetch?: number,                  // default: 10
+  heartbeat?: number,                 // default: 30 (seconds)
+  consumerCheckIntervalMs?: number,   // default: 0 (watchdog disabled)
 )
 ```
 
@@ -76,6 +79,7 @@ new EventBusService(
 | `consume()` | Start consuming messages. Dispatches to all registered handlers via `Promise.allSettled` |
 | `publish(event)` | Publish an event to the exchange. Returns `boolean` |
 | `close()` | Cancel consumer, close channel. Closes connection if `ownsConnection=true` |
+| `isHealthy()` | `true` when the bus has a healthy connection and channel |
 
 #### Publish Event Shape
 
@@ -169,10 +173,16 @@ const bus = new EventBusService(
   undefined,   // logger
   5,          // maxRetries (default: 3)
   10000,      // retryDelay in ms (default: 5000)
-  10,         // maxConnectionRetries (default: 10)
+  10,         // deprecated, ignored (reconnection is unlimited)
   2000,       // initialReconnectDelay in ms (default: 1000)
+  10,         // prefetch (default: 10)
+  30,         // heartbeat in seconds (default: 30)
+  60000,      // consumerCheckIntervalMs (default: 0 — watchdog disabled)
 );
 ```
+
+Reconnection is unlimited with exponential backoff capped at 60s, so a
+consumer never stops permanently after a broker restart or network outage.
 
 ### Shared Connection via `ConnectionProvider`
 
@@ -192,7 +202,10 @@ await consumer.connect(sharedConn, undefined, false);
 ### Connection Provider for Auto-Reconnection
 
 ```ts
-const provider = new ConnectionProvider("amqp://localhost");
+const provider = new ConnectionProvider("amqp://localhost", undefined, {
+  heartbeat: 30,        // seconds (default: 30)
+  connectTimeout: 30000, // ms (default: 30000)
+});
 
 const bus = new EventBusService("events", "my-queue", "my-svc", "1.0.0");
 await bus.connect(
@@ -203,7 +216,23 @@ await bus.connect(
 );
 
 await bus.consume();
-// If channel dies, ensureChannel calls the provider to get a fresh connection
+// If channel dies, ensureChannel calls the provider to get a fresh connection.
+// Concurrent recovery attempts share one connection (single-flight), and the
+// provider drops its cached connection as soon as the broker closes it.
+```
+
+### Consumer Watchdog
+
+```ts
+const bus = new EventBusService(
+  "events", "my-queue", "my-svc", "1.0.0",
+  undefined, 3, 5000, 10, 1000, 10, 30,
+  60000,       // check every 60s that the queue still has a consumer
+);
+
+await bus.consume();
+// If the consumer disappears (e.g. lost during a channel recreation),
+// the watchdog re-registers it automatically
 ```
 
 ### Custom Logger
