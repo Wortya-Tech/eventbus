@@ -258,7 +258,7 @@ export class EventBusService {
    * @param initialReconnectDelay - Initial delay between reconnection attempts in milliseconds. Defaults to 1000.
    * @param prefetch - Maximum number of unacknowledged messages delivered at once. Defaults to 10.
    * @param heartbeat - Heartbeat interval in seconds negotiated with the broker. Defaults to 30.
-   * @param consumerCheckIntervalMs - Consumer watchdog interval in milliseconds. When greater than 0, the bus periodically checks that the queue still has a consumer and re-registers it if it was lost. Defaults to 0 (disabled).
+   * @param consumerCheckIntervalMs - Consumer watchdog interval in milliseconds. While the bus consumes, it periodically checks that it still has a consumer on its channel and re-registers it if it was lost (a safety net for cancels the broker never reports). 0 disables it. Defaults to 60000.
    * @example
    * ```ts
    * const bus = new EventBusService(
@@ -281,7 +281,7 @@ export class EventBusService {
     initialReconnectDelay: number = 1000,
     prefetch: number = 10,
     heartbeat: number = 30,
-    consumerCheckIntervalMs: number = 0,
+    consumerCheckIntervalMs: number = 60000,
   ) {
     this.MAX_RETRIES = maxRetries;
     this.RETRY_DELAY = retryDelay;

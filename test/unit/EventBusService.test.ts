@@ -172,7 +172,7 @@ test("EventBusService", async (t) => {
         assert.ok(true);
     });
 
-    await t.test("should use default heartbeat of 30 and watchdog disabled", () => {
+    await t.test("should use default heartbeat of 30 and a 60s watchdog", () => {
         const service = new EventBusService(
             "test-exchange",
             "test-queue",
@@ -181,7 +181,7 @@ test("EventBusService", async (t) => {
         );
         const priv = service as unknown as Record<string, unknown>;
         assert.equal(priv["HEARTBEAT"], 30);
-        assert.equal(priv["CONSUMER_CHECK_INTERVAL_MS"], 0);
+        assert.equal(priv["CONSUMER_CHECK_INTERVAL_MS"], 60000);
     });
 
     await t.test("should accept custom heartbeat and watchdog interval", () => {
@@ -257,6 +257,14 @@ test("EventBusService", async (t) => {
             "test-queue",
             "test-source",
             "1.0.0",
+            undefined,
+            3,
+            5000,
+            10,
+            1000,
+            10,
+            30,
+            0,
         );
         const priv = service as unknown as Record<string, unknown>;
         (priv["startWatchdog"] as () => void)();

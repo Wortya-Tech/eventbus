@@ -65,7 +65,7 @@ new EventBusService(
   initialReconnectDelay?: number,     // default: 1000ms
   prefetch?: number,                  // default: 10
   heartbeat?: number,                 // default: 30 (seconds)
-  consumerCheckIntervalMs?: number,   // default: 0 (watchdog disabled)
+  consumerCheckIntervalMs?: number,   // default: 60000 (0 disables the watchdog)
 )
 ```
 
@@ -178,7 +178,7 @@ const bus = new EventBusService(
   2000,       // initialReconnectDelay in ms (default: 1000)
   10,         // prefetch (default: 10)
   30,         // heartbeat in seconds (default: 30)
-  60000,      // consumerCheckIntervalMs (default: 0 — watchdog disabled)
+  60000,      // consumerCheckIntervalMs (default: 60000; 0 disables the watchdog)
 );
 ```
 
@@ -223,6 +223,8 @@ await bus.consume();
 ```
 
 ### Consumer Watchdog
+
+On by default (every 60s) for buses that call `consume()`; pass `0` to disable it.
 
 ```ts
 const bus = new EventBusService(

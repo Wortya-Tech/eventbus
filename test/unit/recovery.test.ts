@@ -23,7 +23,10 @@ class FakeChannel extends EventEmitter {
     readonly published: unknown[] = [];
     checkQueueImpl?: () => Promise<{ consumerCount: number }>;
 
-    constructor(connection: { stream: Stream }) {
+    constructor(
+        connection: { stream: Stream },
+        private readonly queue: { missingFor: number } = { missingFor: 0 },
+    ) {
         super();
         this.connection = connection;
     }
@@ -36,6 +39,13 @@ class FakeChannel extends EventEmitter {
 
     async consume(_queue: string, onMessage: Delivery) {
         this.assertOpen();
+        if (this.queue.missingFor > 0) {
+            // Like the broker: 404 on a missing queue closes the channel
+            this.queue.missingFor--;
+            this.emit("error", new Error("NOT_FOUND - queue process is stopped by supervisor"));
+            this.kill();
+            throw new Error("NOT_FOUND - queue process is stopped by supervisor");
+        }
         this.consumers.push(onMessage);
         return { consumerTag: `ctag-${this.consumers.length}` };
     }
@@ -92,10 +102,12 @@ class FakeChannel extends EventEmitter {
 class FakeConnection extends EventEmitter {
     readonly connection = { stream: { destroyed: false } };
     readonly channels: FakeChannel[] = [];
+    /** Number of upcoming consume() calls that find the queue missing. */
+    readonly queue = { missingFor: 0 };
 
     async createChannel() {
         if (this.connection.stream.destroyed) throw new Error("Connection closed");
-        const channel = new FakeChannel(this.connection);
+        const channel = new FakeChannel(this.connection, this.queue);
         this.channels.push(channel);
         return channel;
     }
@@ -315,6 +327,39 @@ test("single recovery owner", async (t) => {
 
         assert.equal(channel.consumers.length + (conn.channels[1]?.consumers.length ?? 0), 2);
         await bus.close();
+    });
+
+    await t.test("should keep retrying the consumer until the cancelled queue is back", async () => {
+        const conn = new FakeConnection();
+        const { logger, entries } = recordingLogger();
+        const bus = newBus(5, logger);
+        await bus.connect(connectionModel(conn), undefined, false, async () => connectionModel(conn));
+        bus.subscribe("h", async () => {});
+        await bus.consume();
+
+        // The queue process is restarting: the next 3 consume calls get 404
+        conn.queue.missingFor = 3;
+        await conn.channels[0]!.consumers[0]!(null);
+        await until(() => priv(bus)["isReconnecting"] === false && bus.isConsumerHealthy());
+
+        assert.equal(conn.queue.missingFor, 0, "every failed attempt was retried");
+        assert.equal(liveConsumers(conn), 1, "exactly one consumer once the queue is back");
+        assert.equal(await bus.publish(event), true);
+        const warns = entries.filter((entry) => entry.level === "warn").map((entry) => entry.msg);
+        assert.ok(warns.some((msg) => /cancelled by the broker/.test(msg)), `no warn for the cancel: ${JSON.stringify(warns)}`);
+        await bus.close();
+    });
+
+    await t.test("should start the watchdog by default", async () => {
+        const conn = new FakeConnection();
+        const bus = newBus();
+        await bus.connect(connectionModel(conn));
+        bus.subscribe("h", async () => {});
+        await bus.consume();
+
+        assert.ok(priv(bus)["watchdogTimer"], "watchdog must run without consumerCheckIntervalMs");
+        await bus.close();
+        assert.equal(priv(bus)["watchdogTimer"], undefined);
     });
 });
 
