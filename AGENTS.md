@@ -79,9 +79,12 @@ npm run coverage
 - **WeakMap close tracking**: `intentionalCloseMap` and `intentionalChannelCloseMap` distinguish intentional vs unintentional channel/connection closes to prevent reconnection loops
 - **Unlimited reconnection with capped backoff**: both channel and connection reconnection retry indefinitely (never "give up"); delay is `min(initialReconnectDelay * 2^(attempt - 1), 60000)`. `maxConnectionRetries` is deprecated and ignored
 - **Single-flight `ConnectionProvider`**: concurrent `create()` calls share one connection attempt; the cached connection is invalidated as soon as the broker closes it (close/error listeners), and connects negotiate a `heartbeat` (default 30s, injected as a URL query parameter)
-- **Consumer self-healing**: the consumer is re-registered after channel reconnection and after `ensureChannel()` recreates a channel; an optional watchdog (`consumerCheckIntervalMs`, default off) re-registers the consumer when `checkQueue` reports `consumerCount === 0`
+- **Single recovery owner**: `ensureChannel()` is single-flight (`channelPromise`), shared by publish, consume, the watchdog and the reconnect loop. `installChannel()` closes the previous channel as intentional before the consumer starts on the new one. Only the close of the current channel starts `handleChannelReconnect`; connection loss uses the same loop
+- **Ack on the delivering channel**: `onMessage(channel, msg)` settles on the channel that delivered the message, never on `this.channel` (a foreign delivery tag gets 406 and kills the channel); a closed delivering channel drops the ack
+- **Consumer self-healing**: the consumer is re-registered after recovery and when the broker cancels it (`null` delivery); an optional watchdog (`consumerCheckIntervalMs`, default off) re-registers it when missing, skips while recovery runs and times out each check (`CONSUMER_CHECK_TIMEOUT_MS`)
+- **Publish during recovery**: `publish()` retries for up to `PUBLISH_RECOVERY_TIMEOUT_MS` (5s) while the channel is (re)created
 - **`connectionProvider` callback**: allows injecting external connection sources (e.g., `ConnectionProvider.create`) for `ensureChannel`
-- **`isHealthy()`**: public check of connection and channel state for application-level health checks
+- **`isHealthy()` / `isConsumerHealthy()`**: public checks of connection and channel state, plus the registered consumer when there are subscribers, for service health endpoints
 - **Promise.allSettled**: all registered handlers execute for every message; individual failures don't block others
 
 ### Testing

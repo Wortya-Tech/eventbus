@@ -77,9 +77,10 @@ new EventBusService(
 | `subscribe(key, handler)` | Register a handler. Idempotent — same key does not overwrite |
 | `unsubscribe(key)` | Remove a handler by key |
 | `consume()` | Start consuming messages. Dispatches to all registered handlers via `Promise.allSettled` |
-| `publish(event)` | Publish an event to the exchange. Returns `boolean` |
+| `publish(event)` | Publish an event to the exchange. Waits up to 5s for a channel being (re)created before returning `false` |
 | `close()` | Cancel consumer, close channel. Closes connection if `ownsConnection=true` |
 | `isHealthy()` | `true` when the bus has a healthy connection and channel |
+| `isConsumerHealthy()` | `isHealthy()` and, when the bus has subscribers, a consumer registered on the current channel. Wire it to the service's `/health` so the orchestrator replaces a task whose consumer is gone |
 
 #### Publish Event Shape
 
@@ -231,8 +232,18 @@ const bus = new EventBusService(
 );
 
 await bus.consume();
-// If the consumer disappears (e.g. lost during a channel recreation),
-// the watchdog re-registers it automatically
+// If the consumer disappears from a healthy channel, the watchdog
+// re-registers it. It never recreates the channel itself: a dead channel is
+// handed to the reconnect loop, and checks are skipped while that loop runs.
+// Each check times out after 30s, so a hung call cannot stop the watchdog.
+```
+
+### Health Check
+
+```ts
+app.get("/health", (_req, res) => {
+  res.status(bus.isConsumerHealthy() ? 200 : 503).end();
+});
 ```
 
 ### Custom Logger
@@ -263,7 +274,10 @@ const bus = new EventBusService("events", "q", "src", "1.0.0", logger);
 - **ConnectionProvider**: share one connection across multiple services, auto-recreate if dead
 - **Owned and shared connections**: `ownsConnection` flag controls who closes the connection
 - **Exponential backoff**: `initialReconnectDelay * 2^(attempt - 1)`
-- **Automatic reconnection**: channel death triggers `handleChannelReconnect`, connection death triggers `handleConnectionReconnect`
+- **Automatic reconnection**: channel or connection death starts one recovery loop (`handleChannelReconnect`); attempts log at `warn` on the first try and every 10th, and the recovery logs at `warn`
+- **Single channel owner**: every path that needs a channel (publish, consume, watchdog, reconnect loop) shares one in-flight creation; a replaced channel is closed on purpose first, so two consumers never run side by side
+- **Ack on the delivering channel**: ack/nack and the retry publish go to the channel that delivered the message; if it is gone, the ack is dropped and the broker redelivers
+- **Broker-cancelled consumers**: when the broker cancels the consumer (queue restarted), the bus re-registers it
 - **`connectionProvider` callback**: supply fresh connections on channel failure
 - **Graceful close**: `close()` cancels consumer, closes channel, marks as intentional to prevent reconnect loops
 

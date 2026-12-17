@@ -59,6 +59,23 @@ export function rabbitmqUrlWithHeartbeat(
 }
 
 /**
+ * Rejects when `promise` does not settle within `ms`. The original promise
+ * keeps running; only the caller stops waiting for it.
+ */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = globalThis.setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms}ms`)),
+      ms,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    globalThis.clearTimeout(timer);
+  });
+}
+
+/**
  * Provides a shared RabbitMQ connection that can be reused across multiple services.
  * @example
  * ```ts
@@ -184,6 +201,16 @@ export class ConnectionProvider {
 export class EventBusService {
   private connection?: ChannelModel;
   private channel?: Channel;
+  /** In-flight channel creation (connect or recreation), shared by every caller. */
+  private channelPromise?: Promise<Channel>;
+  /** Channel the consumer is registered on; acks always go to the delivering channel. */
+  private consumerChannel?: Channel;
+  private consumerStarting?: Promise<void>;
+  /** Set by consume(): recovery re-registers the consumer only for buses that consume. */
+  private consumerRequested: boolean;
+  private readonly closedChannels = new WeakSet<Channel>();
+  private readonly closedConnections = new WeakSet<ChannelModel>();
+  private readonly trackedConnections = new WeakSet<ChannelModel>();
   private readonly deadLetterExchange: string;
   private readonly retryExchange: string;
   private readonly subscribers: Map<string, MessageHandler>;
@@ -201,6 +228,13 @@ export class EventBusService {
   private readonly CONNECT_TIMEOUT: number;
   private readonly HEARTBEAT: number;
   private readonly CONSUMER_CHECK_INTERVAL_MS: number;
+  /** A watchdog check that takes longer than this is abandoned, so the next tick can run. */
+  private readonly CONSUMER_CHECK_TIMEOUT_MS: number;
+  /** How long publish() waits for a channel being (re)created before giving up. */
+  private readonly PUBLISH_RECOVERY_TIMEOUT_MS: number;
+  private readonly CHANNEL_CLOSE_TIMEOUT_MS: number;
+  /** Reconnect attempts are logged at warn on the first attempt and every Nth after it. */
+  private readonly RECONNECT_WARN_EVERY: number;
   private readonly PREFETCH: number;
   private isReconnecting: boolean;
   private rabbitmqUrl?: string;
@@ -257,6 +291,10 @@ export class EventBusService {
     this.CONNECT_TIMEOUT = 30000;
     this.HEARTBEAT = heartbeat;
     this.CONSUMER_CHECK_INTERVAL_MS = consumerCheckIntervalMs;
+    this.CONSUMER_CHECK_TIMEOUT_MS = 30000;
+    this.PUBLISH_RECOVERY_TIMEOUT_MS = 5000;
+    this.CHANNEL_CLOSE_TIMEOUT_MS = 5000;
+    this.RECONNECT_WARN_EVERY = 10;
     this.PREFETCH = prefetch;
     this.deadLetterExchange = `${this.queueName}.dlx`;
     this.retryExchange = `${this.queueName}.retry`;
@@ -266,6 +304,7 @@ export class EventBusService {
     this.isCheckingConsumer = false;
     this.isClosed = false;
     this.ownsConnection = false;
+    this.consumerRequested = false;
   }
 
   /**
@@ -320,6 +359,9 @@ export class EventBusService {
     ownsConnection: boolean = false,
     connectionProvider?: () => Promise<ChannelModel>,
   ): Promise<void> {
+    if (!connection) {
+      throw new Error("Cannot connect");
+    }
     this.connection = connection;
     this.ownsConnection = ownsConnection;
     this.connectionProvider = connectionProvider;
@@ -327,47 +369,27 @@ export class EventBusService {
     if (rabbitmqUrl) {
       this.rabbitmqUrl = rabbitmqUrl;
     }
-    if (!this.connection) {
-      throw new Error("Cannot connect");
-    }
-    const conn = this.connection;
-    this.channel = await conn.createChannel();
+    this.trackConnection(connection);
 
-    // Setup channel event handlers for all services
-    this.setupChannelHandlers(this.channel);
-
-    // Setup main exchange
-    await this.assertTopology(this.channel);
-
-    // Setup queue
-    await this.createQueue();
-
-    // Only setup connection event handlers if this service owns the connection
-    if (this.ownsConnection) {
-      // Handle connection errors
-      conn.on("error", async (err: unknown) => {
-        this.logger.error({ err }, "RabbitMQ connection error");
-        const isIntentional = intentionalCloseMap.get(conn);
-        if (!isIntentional) {
-          await this.handleConnectionReconnect();
-        }
-      });
-
-      conn.on("close", async () => {
-        const isIntentional = intentionalCloseMap.get(conn);
-        if (isIntentional) {
-          this.logger.info("RabbitMQ connection closed intentionally");
-        } else {
-          this.logger.warn("RabbitMQ connection closed unexpectedly");
-          await this.handleConnectionReconnect();
-        }
-      });
+    // Publishes issued while connecting wait for this channel instead of failing
+    const pending = this.buildChannel(connection).then(async (channel) => {
+      await this.installChannel(channel);
+      return channel;
+    });
+    this.channelPromise = pending;
+    try {
+      await pending;
+    } finally {
+      if (this.channelPromise === pending) {
+        this.channelPromise = undefined;
+      }
     }
   }
 
-  private isConnectionAlive(connection: ChannelModel): boolean {
+  private isConnectionAlive(connection?: ChannelModel): boolean {
     try {
       if (!connection) return false;
+      if (this.closedConnections.has(connection)) return false;
       const con = connection as {
         connection?: { stream?: { destroyed?: boolean } };
       };
@@ -382,6 +404,7 @@ export class EventBusService {
   private isChannelHealthy(channel?: Channel): boolean {
     try {
       if (!channel) return false;
+      if (this.closedChannels.has(channel)) return false;
       const ch = channel as {
         connection?: { stream?: { destroyed?: boolean } };
       };
@@ -394,27 +417,67 @@ export class EventBusService {
   }
 
   /**
-   * Registers the channel event handlers that drive reconnection.
-   * The channel instance is captured in the closure so the intentional-close
-   * map is always checked against the channel that emitted the event.
+   * Listens to a connection once per bus: marks it closed as soon as the
+   * broker drops it and, for owned connections, starts recovery.
    */
-  private setupChannelHandlers(channel: Channel): void {
-    channel.on("error", async (err: unknown) => {
-      this.logger.error({ err }, "RabbitMQ channel error");
-      const isIntentional = intentionalChannelCloseMap.get(channel);
-      if (!isIntentional) {
-        await this.handleChannelReconnect();
-      }
+  private trackConnection(connection: ChannelModel): void {
+    if (
+      this.trackedConnections.has(connection) ||
+      typeof (connection as { on?: unknown }).on !== "function"
+    ) {
+      return;
+    }
+    this.trackedConnections.add(connection);
+
+    // An "error" event without a listener would crash the process; the
+    // "close" event that always follows drives the recovery.
+    connection.on("error", (err: unknown) => {
+      this.logger.error({ err }, "RabbitMQ connection error");
     });
 
-    channel.on("close", async () => {
-      const isIntentional = intentionalChannelCloseMap.get(channel);
-      if (isIntentional) {
+    connection.on("close", () => {
+      this.closedConnections.add(connection);
+      if (intentionalCloseMap.get(connection) || this.isClosed) {
+        this.logger.info("RabbitMQ connection closed intentionally");
+        return;
+      }
+      if (connection !== this.connection) {
+        this.logger.info("A previous RabbitMQ connection closed, ignoring");
+        return;
+      }
+      this.logger.warn("RabbitMQ connection closed unexpectedly");
+      // Shared connections are recovered through the close of their channels
+      if (this.ownsConnection) {
+        void this.handleConnectionReconnect();
+      }
+    });
+  }
+
+  /**
+   * Registers the channel event handlers that drive reconnection.
+   * Only the close of the bus's current channel starts a recovery: channels
+   * already replaced, or closed on purpose, are ignored.
+   */
+  private setupChannelHandlers(channel: Channel): void {
+    // amqplib always emits "close" after "error", so recovery starts there
+    channel.on("error", (err: unknown) => {
+      this.logger.error({ err }, "RabbitMQ channel error");
+    });
+
+    channel.on("close", () => {
+      this.closedChannels.add(channel);
+      if (intentionalChannelCloseMap.get(channel)) {
         this.logger.info("RabbitMQ channel closed intentionally");
-      } else {
-        this.logger.warn("RabbitMQ channel closed unexpectedly");
-        this.consumerTag = undefined;
-        await this.handleChannelReconnect();
+        return;
+      }
+      if (channel !== this.channel) {
+        this.logger.info("A replaced RabbitMQ channel closed, ignoring");
+        return;
+      }
+      this.logger.warn("RabbitMQ channel closed unexpectedly");
+      this.clearConsumer();
+      if (!this.isClosed) {
+        void this.handleChannelReconnect();
       }
     });
   }
@@ -447,131 +510,229 @@ export class EventBusService {
     );
   }
 
-  private async ensureChannel(): Promise<Channel> {
-    // If channel is healthy, return it
-    if (this.channel && this.isChannelHealthy(this.channel)) {
-      return this.channel;
+  /** Opens a channel with handlers, exchanges and queues; closes it if setup fails. */
+  private async buildChannel(connection: ChannelModel): Promise<Channel> {
+    const channel = await connection.createChannel();
+    this.setupChannelHandlers(channel);
+    try {
+      await this.assertTopology(channel);
+      await this.createQueueInternal(channel);
+      return channel;
+    } catch (error) {
+      await this.closeChannelQuietly(channel);
+      throw error;
     }
+  }
 
-    this.logger.warn("Channel is not healthy, attempting to recreate...");
+  /**
+   * Makes `channel` the bus channel. The previous channel is closed on
+   * purpose (its close does not start a reconnection), which also cancels
+   * its consumer at the broker, so two consumers never live side by side.
+   */
+  private async installChannel(channel: Channel): Promise<void> {
+    if (this.isClosed) {
+      await this.closeChannelQuietly(channel);
+      throw new Error("Event bus is closed");
+    }
+    const previous = this.channel;
+    this.channel = channel;
+    if (this.consumerChannel !== channel) {
+      this.clearConsumer();
+    }
+    if (previous && previous !== channel) {
+      await this.closeChannelQuietly(previous);
+    }
+  }
 
-    // Try to get a fresh connection if provider is available
+  private async closeChannelQuietly(channel: Channel): Promise<void> {
+    intentionalChannelCloseMap.set(channel, true);
+    if (this.closedChannels.has(channel)) {
+      return;
+    }
+    this.closedChannels.add(channel);
+    try {
+      await withTimeout(
+        channel.close(),
+        this.CHANNEL_CLOSE_TIMEOUT_MS,
+        "Closing channel",
+      );
+    } catch (error) {
+      this.logger.debug({ error }, "Channel was already closed");
+    }
+  }
+
+  private clearConsumer(): void {
+    this.consumerTag = undefined;
+    this.consumerChannel = undefined;
+    this.consumerStarting = undefined;
+  }
+
+  private wantsConsumer(): boolean {
+    return this.consumerRequested && this.subscribers.size > 0;
+  }
+
+  private hasConsumerOn(channel: Channel): boolean {
+    return this.consumerChannel === channel && !!this.consumerTag;
+  }
+
+  /**
+   * Returns the current connection, or a fresh one from the provider (or the
+   * URL, when there is no provider and the current connection is dead).
+   */
+  private async obtainConnection(): Promise<ChannelModel> {
     if (this.connectionProvider) {
       try {
         this.connection = await this.connectionProvider();
       } catch (error) {
-        this.logger.error({ error }, "Failed to get connection from provider");
+        if (!this.isConnectionAlive(this.connection)) {
+          // The caller (reconnect loop or publish) reports the failure
+          throw error;
+        }
+        this.logger.warn(
+          { error },
+          "Failed to get connection from provider, using the current one",
+        );
+      }
+    } else if (!this.isConnectionAlive(this.connection) && this.rabbitmqUrl) {
+      this.logger.info("Reconnecting connection directly...");
+      this.connection = await rabbitmqConnect(
+        rabbitmqUrlWithHeartbeat(this.rabbitmqUrl, this.HEARTBEAT),
+        {
+          timeout: this.CONNECT_TIMEOUT,
+        },
+      );
+      // The bus created this connection itself, so it owns it
+      this.ownsConnection = true;
+    }
+
+    const connection = this.connection;
+    if (!connection || !this.isConnectionAlive(connection)) {
+      throw new Error("No healthy connection available");
+    }
+    this.trackConnection(connection);
+    return connection;
+  }
+
+  /**
+   * Returns a healthy channel. Every caller (publish, consume, watchdog,
+   * reconnect loop) shares a single in-flight creation, so concurrent callers
+   * never open competing channels.
+   */
+  private ensureChannel(): Promise<Channel> {
+    if (this.channelPromise) {
+      return this.channelPromise;
+    }
+    if (this.channel && this.isChannelHealthy(this.channel)) {
+      return Promise.resolve(this.channel);
+    }
+    const pending = this.recreateChannel();
+    this.channelPromise = pending;
+    const clear = () => {
+      if (this.channelPromise === pending) {
+        this.channelPromise = undefined;
+      }
+    };
+    pending.then(clear, clear);
+    return pending;
+  }
+
+  private async recreateChannel(): Promise<Channel> {
+    // While the reconnect loop runs it reports progress itself; publishes
+    // retrying in the meantime would otherwise log on every attempt
+    const level = this.isReconnecting ? "debug" : "warn";
+    this.logger[level]("Channel is not healthy, recreating it");
+    const connection = await this.obtainConnection();
+    const channel = await this.buildChannel(connection);
+    await this.installChannel(channel);
+
+    if (this.wantsConsumer()) {
+      try {
+        await this.startConsumer(channel);
+      } catch (error) {
+        // Publishing can go on; the reconnect loop keeps trying the consumer
+        this.logger.warn(
+          { error },
+          "Failed to restart the consumer after channel recreation",
+        );
+        if (!this.isClosed) {
+          void this.handleChannelReconnect();
+        }
       }
     }
 
-    // Check if connection is alive
-    if (!this.connection || !this.isConnectionAlive(this.connection)) {
-      throw new Error("No healthy connection available");
-    }
-
-    const conn = this.connection;
-
-    // Create a new channel
-    this.channel = await conn.createChannel();
-
-    // Re-setup channel event handlers
-    this.setupChannelHandlers(this.channel);
-
-    // Re-setup exchanges and queues
-    await this.assertTopology(this.channel);
-
-    // Create queues using the new channel
-    await this.createQueueInternal(this.channel);
-
-    // Restart the consumer if it was active on the previous channel
-    if (this.subscribers.size > 0 && this.consumerTag) {
-      this.logger.info("Restarting consumer after channel recreation");
-      this.consumerTag = undefined;
-      await this.consume();
-    }
-
     this.logger.info("Channel recreated successfully");
-    return this.channel;
+    return channel;
   }
 
+  /**
+   * The single recovery loop for channel and connection loss. It retries
+   * forever with capped backoff until the bus has a healthy channel and, for
+   * consuming buses, a consumer registered on it.
+   */
   private async handleChannelReconnect(): Promise<void> {
     if (this.isReconnecting) {
-      this.logger.info("Channel reconnection already in progress, skipping");
+      this.logger.info("Reconnection already in progress, skipping");
+      return;
+    }
+    if (this.isClosed) {
       return;
     }
 
     this.isReconnecting = true;
+    const startedAt = Date.now();
     try {
       // Retry indefinitely: a permanently dead consumer is worse than
       // retrying forever, so there is no "giving up" anymore.
       for (let attempt = 1; ; attempt++) {
         if (this.isClosed) {
-          this.logger.info("Bus is closed, stopping channel reconnection");
+          this.logger.info("Bus is closed, stopping reconnection");
           return;
         }
         const delay = this.reconnectDelay(attempt);
-        this.logger.info(
-          `Attempting to reconnect channel (attempt ${attempt}) in ${delay}ms`,
-        );
+        const message = `Attempting to recover RabbitMQ channel for queue ${this.queueName} (attempt ${attempt}) in ${delay}ms`;
+        if (attempt === 1 || attempt % this.RECONNECT_WARN_EVERY === 0) {
+          this.logger.warn(message);
+        } else {
+          this.logger.info(message);
+        }
 
         await setTimeout(delay);
 
         if (this.isClosed) {
-          this.logger.info("Bus is closed, stopping channel reconnection");
+          this.logger.info("Bus is closed, stopping reconnection");
+          return;
+        }
+
+        if (
+          !this.connectionProvider &&
+          !this.rabbitmqUrl &&
+          !this.isConnectionAlive(this.connection)
+        ) {
+          this.logger.error(
+            "No recovery path available (no connectionProvider and no rabbitmqUrl). Stopping channel reconnection.",
+          );
           return;
         }
 
         try {
-          // First, try to get a fresh connection if provider is available
-          if (this.connectionProvider) {
-            this.logger.info("Getting fresh connection from provider...");
-            this.connection = await this.connectionProvider();
-          } else if (!this.isConnectionAlive(this.connection as ChannelModel)) {
-            // Without a provider, fall back to reconnecting directly
-            if (this.rabbitmqUrl) {
-              this.logger.info("Reconnecting connection directly...");
-              this.connection = await rabbitmqConnect(
-                rabbitmqUrlWithHeartbeat(this.rabbitmqUrl, this.HEARTBEAT),
-                {
-                  timeout: this.CONNECT_TIMEOUT,
-                },
-              );
-              // The bus created this connection itself, so it owns it
-              this.ownsConnection = true;
-            }
+          const channel = await this.ensureChannel();
+          if (this.wantsConsumer() && !this.hasConsumerOn(channel)) {
+            await this.startConsumer(channel);
+          }
+          if (this.channel !== channel || this.closedChannels.has(channel)) {
+            throw new Error("Channel was lost during recovery");
           }
 
-          // Check if connection is still alive
-          if (!this.connection || !this.isConnectionAlive(this.connection)) {
-            if (!this.connectionProvider && !this.rabbitmqUrl) {
-              this.logger.error(
-                "No recovery path available (no connectionProvider and no rabbitmqUrl). Stopping channel reconnection.",
-              );
-              return;
-            }
-            throw new Error("Connection is not available or destroyed");
-          }
-
-          this.logger.info("Creating new channel...");
-          this.channel = await this.connection.createChannel();
-
-          // Re-setup channel event handlers
-          this.setupChannelHandlers(this.channel);
-
-          // Re-setup exchanges and queues
-          await this.assertTopology(this.channel);
-          await this.createQueue();
-
-          // Restart consumer if there are subscribers
-          if (this.subscribers.size > 0) {
-            this.logger.info("Restarting consumer after channel reconnection");
-            await this.consume();
-          }
-
-          this.logger.info("Successfully reconnected channel");
+          this.logger.warn(
+            { attempts: attempt, durationMs: Date.now() - startedAt, consumer: this.wantsConsumer() },
+            `RabbitMQ channel for queue ${this.queueName} recovered after ${attempt} attempt(s)`,
+          );
           return;
         } catch (error) {
-          this.logger.error({ error }, "Failed to reconnect channel");
+          this.logger.error(
+            { error, attempt },
+            `Failed to recover RabbitMQ channel for queue ${this.queueName}`,
+          );
         }
       }
     } finally {
@@ -579,85 +740,18 @@ export class EventBusService {
     }
   }
 
+  /**
+   * Recovery after an owned connection is lost. Uses the same loop as channel
+   * loss, so both events converge on a single recovery.
+   */
   private async handleConnectionReconnect(): Promise<void> {
-    if (this.isReconnecting) {
-      this.logger.info("Connection reconnection already in progress, skipping");
-      return;
-    }
-
     if (!this.rabbitmqUrl && !this.connectionProvider) {
       this.logger.error(
         "No rabbitmqUrl or connectionProvider available for reconnection. Stopping connection reconnection.",
       );
       return;
     }
-
-    this.isReconnecting = true;
-    try {
-      // Retry indefinitely: a permanently dead consumer is worse than
-      // retrying forever, so there is no "giving up" anymore.
-      for (let attempt = 1; ; attempt++) {
-        if (this.isClosed) {
-          this.logger.info("Bus is closed, stopping connection reconnection");
-          return;
-        }
-        const delay = this.reconnectDelay(attempt);
-        this.logger.info(
-          `Attempting to reconnect connection (attempt ${attempt}) in ${delay}ms`,
-        );
-
-        await setTimeout(delay);
-
-        if (this.isClosed) {
-          this.logger.info("Bus is closed, stopping connection reconnection");
-          return;
-        }
-
-        try {
-          let newConnection: ChannelModel | undefined;
-          if (this.connectionProvider) {
-            newConnection = await this.connectionProvider();
-          } else {
-            if (!this.rabbitmqUrl) {
-              throw new Error("No RabbitMQ URL available for reconnection");
-            }
-
-            this.logger.info("Creating new RabbitMQ connection...");
-            newConnection = await rabbitmqConnect(
-              rabbitmqUrlWithHeartbeat(this.rabbitmqUrl, this.HEARTBEAT),
-              {
-                timeout: this.CONNECT_TIMEOUT,
-              },
-            );
-          }
-
-          if (!newConnection || !this.isConnectionAlive(newConnection)) {
-            throw new Error("Connection is not available or destroyed");
-          }
-
-          this.logger.info("Reconnecting to RabbitMQ...");
-          await this.connect(
-            newConnection,
-            this.rabbitmqUrl,
-            this.ownsConnection,
-            this.connectionProvider,
-          );
-
-          // Restart consumer if there are subscribers
-          if (this.subscribers.size > 0) {
-            this.logger.info("Restarting consumer after reconnection");
-            await this.consume();
-          }
-
-          this.logger.info("Successfully reconnected to RabbitMQ");
-          return;
-        } catch (error) {
-          this.logger.error({ error }, "Failed to reconnect to RabbitMQ");
-        }
-      }
-    } finally {
-      this.isReconnecting = false;
-    }
+    await this.handleChannelReconnect();
   }
 
   private async createQueueInternal(channel: Channel): Promise<void> {
@@ -693,11 +787,6 @@ export class EventBusService {
     await channel.bindQueue(this.queueName, this.exchangeName, "");
   }
 
-  private async createQueue(): Promise<void> {
-    if (!this.channel) throw new Error("Channel not initialized");
-    await this.createQueueInternal(this.channel);
-  }
-
   /**
    * Returns whether the bus currently has a healthy connection and channel.
    * Useful for application-level health checks.
@@ -710,9 +799,31 @@ export class EventBusService {
    */
   isHealthy(): boolean {
     return (
-      this.isConnectionAlive(this.connection as ChannelModel) &&
+      this.isConnectionAlive(this.connection) &&
       this.isChannelHealthy(this.channel)
     );
+  }
+
+  /**
+   * Like isHealthy(), and when the bus has subscribers, also requires a
+   * consumer registered on the current channel. Wire it to the service's
+   * health endpoint so the orchestrator replaces a task whose consumer is
+   * gone instead of leaving it running without consuming.
+   * @example
+   * ```ts
+   * app.get("/health", (_req, res) => {
+   *   res.status(bus.isConsumerHealthy() ? 200 : 503).end();
+   * });
+   * ```
+   */
+  isConsumerHealthy(): boolean {
+    if (!this.isHealthy()) {
+      return false;
+    }
+    if (this.subscribers.size === 0) {
+      return true;
+    }
+    return !!this.channel && this.hasConsumerOn(this.channel);
   }
 
   private startWatchdog(): void {
@@ -737,32 +848,97 @@ export class EventBusService {
   }
 
   /**
-   * Periodic safety net: if the queue has no consumer attached (for example,
-   * the consumer was lost while the channel was recreated by publish()),
-   * re-register it.
+   * Periodic safety net: re-registers the consumer when it is gone from a
+   * healthy channel. It never replaces the channel itself: a dead channel is
+   * handed to the reconnect loop, and the check is skipped while that loop
+   * (or any channel creation) is running. Each check is bounded by a timeout
+   * so a call that never settles cannot stop the watchdog.
    */
   private async checkConsumerAlive(): Promise<void> {
-    if (this.isCheckingConsumer) {
+    if (
+      this.isCheckingConsumer ||
+      this.isReconnecting ||
+      this.channelPromise ||
+      this.isClosed ||
+      !this.wantsConsumer()
+    ) {
       return;
     }
     this.isCheckingConsumer = true;
     try {
-      if (this.subscribers.size === 0) {
-        return;
-      }
-      const channel = await this.ensureChannel();
-      const queueInfo = await channel.checkQueue(this.queueName);
-      if (queueInfo.consumerCount === 0) {
-        this.logger.warn(
-          "Watchdog detected a queue without consumers, restarting consumer",
-        );
-        this.consumerTag = undefined;
-        await this.consume();
-      }
+      await withTimeout(
+        this.runConsumerCheck(),
+        this.CONSUMER_CHECK_TIMEOUT_MS,
+        "Watchdog consumer check",
+      );
     } catch (error) {
-      this.logger.error({ error }, "Watchdog consumer check failed");
+      this.logger.warn({ error }, "Watchdog consumer check failed");
     } finally {
       this.isCheckingConsumer = false;
+    }
+  }
+
+  private async runConsumerCheck(): Promise<void> {
+    const channel = this.channel;
+    if (!channel || !this.isChannelHealthy(channel)) {
+      this.logger.warn("Watchdog found no healthy channel, starting recovery");
+      void this.handleChannelReconnect();
+      return;
+    }
+
+    const queueInfo = await channel.checkQueue(this.queueName);
+    if (this.isReconnecting || this.channel !== channel) {
+      // Recovery took over while the check was running
+      return;
+    }
+    // consumerCount alone is not enough: other replicas' consumers count too
+    if (queueInfo.consumerCount === 0 || !this.hasConsumerOn(channel)) {
+      this.logger.warn(
+        "Watchdog detected a missing consumer, restarting consumer",
+      );
+      this.clearConsumer();
+      await this.startConsumer(channel);
+      this.logger.warn("Watchdog re-registered the consumer");
+    }
+  }
+
+  /**
+   * Registers the consumer on `channel` unless it is already registered (or
+   * being registered) there.
+   */
+  private async startConsumer(channel: Channel): Promise<void> {
+    if (this.consumerChannel === channel) {
+      if (this.consumerTag) return;
+      if (this.consumerStarting) return this.consumerStarting;
+    }
+    this.clearConsumer();
+    this.consumerChannel = channel;
+
+    const starting = (async () => {
+      await channel.prefetch(this.PREFETCH);
+      const result = await channel.consume(
+        this.queueName,
+        (msg: Message | null) =>
+          this.onMessage(channel, msg).catch((error: unknown) => {
+            this.logger.error({ error }, "Unexpected error handling a delivery");
+          }),
+      );
+      if (this.consumerChannel === channel) {
+        this.consumerTag = result.consumerTag;
+      }
+    })();
+    this.consumerStarting = starting;
+    try {
+      await starting;
+    } catch (error) {
+      if (this.consumerChannel === channel) {
+        this.clearConsumer();
+      }
+      throw error;
+    } finally {
+      if (this.consumerStarting === starting) {
+        this.consumerStarting = undefined;
+      }
     }
   }
 
@@ -775,91 +951,132 @@ export class EventBusService {
    * ```
    */
   async consume(): Promise<void> {
+    this.consumerRequested = true;
     // Ensure we have a healthy channel before consuming
     const channel = await this.ensureChannel();
-    channel.prefetch(this.PREFETCH);
-
-    const result = await channel.consume(
-      this.queueName,
-      async (msg: Message | null) => {
-        if (!msg) return;
-
-        this.logger.info(
-          msg.properties,
-          `Received message of type ${msg.properties.contentType}`,
-        );
-
-        try {
-          const retryCount = (msg.properties.headers?.["x-retry-count"] ||
-            0) as number;
-
-          // Get all handlers for this message type
-          const handlers = this.subscribers.values();
-
-          // Execute all handlers
-          this.logger.info(
-            msg.properties,
-            `Received message of type ${msg.properties.contentType}`,
-          );
-          const results = await Promise.allSettled(
-            Array.from(handlers).map((handler) =>
-              handler(msg.content, msg.properties),
-            ),
-          );
-
-          // Check if any handlers failed
-          const hasFailures = results.some(
-            (result) => result.status === "rejected",
-          );
-
-          if (hasFailures) {
-            if (retryCount >= this.MAX_RETRIES) {
-              // Send to dead letter queue by rejecting without requeue
-              this.logger.warn(
-                msg.properties,
-                `Message exceeded maximum retries (${this.MAX_RETRIES}), sending to DLQ`,
-              );
-              this.channel?.nack(msg, false, false);
-            } else {
-              // Publish to retry exchange with incremented counter
-              this.logger.info(
-                msg.properties,
-                `Retrying message (attempt ${retryCount + 1} of ${this.MAX_RETRIES})`,
-              );
-              const headers = {
-                ...msg.properties.headers,
-                "x-retry-count": retryCount + 1,
-                "x-first-death-exchange": this.exchangeName,
-                "x-first-death-queue": this.queueName,
-              };
-
-              this.channel?.publish(this.retryExchange, "", msg.content, {
-                ...msg.properties,
-                headers,
-              });
-              this.channel?.ack(msg);
-            }
-          } else {
-            this.logger.info(msg.properties, "Message success delivey");
-            this.channel?.ack(msg);
-          }
-        } catch (error) {
-          this.logger.error(
-            { error, propreties: msg.properties },
-            `Error processing message`,
-          );
-          // On unexpected errors, send directly to DLQ
-          this.channel?.nack(msg, false, false);
-        }
-      },
-    );
-
-    this.consumerTag = result.consumerTag;
+    await this.startConsumer(channel);
     this.startWatchdog();
   }
 
   /**
+   * Handles one delivery. Ack, nack and the retry publish always go to the
+   * channel that delivered the message: a delivery tag is only valid there,
+   * and acking it on another channel makes the broker close that channel
+   * with 406 PRECONDITION_FAILED.
+   */
+  private async onMessage(channel: Channel, msg: Message | null): Promise<void> {
+    if (!msg) {
+      this.handleConsumerCancelled(channel);
+      return;
+    }
+
+    this.logger.info(
+      msg.properties,
+      `Received message of type ${msg.properties.contentType}`,
+    );
+
+    try {
+      const retryCount = (msg.properties.headers?.["x-retry-count"] ||
+        0) as number;
+
+      // Execute all handlers
+      const handlers = Array.from(this.subscribers.values());
+      const results = await Promise.allSettled(
+        handlers.map((handler) => handler(msg.content, msg.properties)),
+      );
+
+      // Check if any handlers failed
+      const hasFailures = results.some(
+        (result) => result.status === "rejected",
+      );
+
+      if (hasFailures) {
+        if (retryCount >= this.MAX_RETRIES) {
+          // Send to dead letter queue by rejecting without requeue
+          this.logger.warn(
+            msg.properties,
+            `Message exceeded maximum retries (${this.MAX_RETRIES}), sending to DLQ`,
+          );
+          this.settle(channel, "nack", () => channel.nack(msg, false, false));
+        } else {
+          // Publish to retry exchange with incremented counter
+          this.logger.info(
+            msg.properties,
+            `Retrying message (attempt ${retryCount + 1} of ${this.MAX_RETRIES})`,
+          );
+          const headers = {
+            ...msg.properties.headers,
+            "x-retry-count": retryCount + 1,
+            "x-first-death-exchange": this.exchangeName,
+            "x-first-death-queue": this.queueName,
+          };
+
+          this.settle(channel, "retry", () => {
+            channel.publish(this.retryExchange, "", msg.content, {
+              ...msg.properties,
+              headers,
+            });
+            channel.ack(msg);
+          });
+        }
+      } else {
+        this.logger.info(msg.properties, "Message success delivey");
+        this.settle(channel, "ack", () => channel.ack(msg));
+      }
+    } catch (error) {
+      this.logger.error(
+        { error, propreties: msg.properties },
+        `Error processing message`,
+      );
+      // On unexpected errors, send directly to DLQ
+      this.settle(channel, "nack", () => channel.nack(msg, false, false));
+    }
+  }
+
+  /**
+   * Runs an ack/nack on the delivering channel. If that channel is gone the
+   * message is left unacknowledged: the broker requeues it and redelivers it
+   * to the recovered consumer.
+   */
+  private settle(channel: Channel, action: string, run: () => void): void {
+    if (this.closedChannels.has(channel)) {
+      this.logger.warn(
+        `Delivering channel closed before ${action}; the broker will redeliver the message`,
+      );
+      return;
+    }
+    try {
+      run();
+    } catch (error) {
+      this.logger.warn(
+        { error },
+        `Could not ${action} the message on its channel; the broker will redeliver it`,
+      );
+    }
+  }
+
+  /**
+   * amqplib calls the consumer with null when the broker cancels it (for
+   * example, the queue process restarted during broker maintenance). The
+   * channel stays open, so nothing else would notice the consumer is gone.
+   */
+  private handleConsumerCancelled(channel: Channel): void {
+    if (channel !== this.consumerChannel) {
+      return;
+    }
+    this.logger.warn(
+      `Consumer for queue ${this.queueName} was cancelled by the broker, re-registering it`,
+    );
+    this.clearConsumer();
+    if (!this.isClosed) {
+      void this.handleChannelReconnect();
+    }
+  }
+
+  /**
    * Publishes an event to the exchange.
+   * If the channel is being (re)created, waits for it (up to
+   * PUBLISH_RECOVERY_TIMEOUT_MS) instead of dropping the event.
    * @param event - The event payload to publish.
    * @returns True if the event was published successfully.
    * @example
@@ -875,25 +1092,40 @@ export class EventBusService {
    * ```
    */
   async publish(event: EventPublish): Promise<boolean> {
-    try {
-      // Ensure we have a healthy channel before publishing
-      const channel = await this.ensureChannel();
-      return channel.publish(this.exchangeName, event.type, event.data, {
-        type: event.type,
-        appId: `${this.source}@${this.version}+${this.exchangeName}`,
-        contentEncoding: event.metadata.contentEncoding,
-        timestamp: event.metadata?.timestamp ?? Date.now(),
-        persistent: event.metadata?.persistent ?? false,
-        contentType: event.metadata.contentType,
-        messageId: randomUUID(),
-        correlationId: event.metadata.correlationId,
-      });
-    } catch (error) {
-      this.logger.error(
-        { error, eventType: event.type },
-        "Failed to publish event",
-      );
-      return false;
+    const deadline = Date.now() + this.PUBLISH_RECOVERY_TIMEOUT_MS;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const channel = await withTimeout(
+          this.ensureChannel(),
+          Math.max(deadline - Date.now(), 1),
+          "Waiting for a healthy channel",
+        );
+        return channel.publish(this.exchangeName, event.type, event.data, {
+          type: event.type,
+          appId: `${this.source}@${this.version}+${this.exchangeName}`,
+          contentEncoding: event.metadata.contentEncoding,
+          timestamp: event.metadata?.timestamp ?? Date.now(),
+          persistent: event.metadata?.persistent ?? false,
+          contentType: event.metadata.contentType,
+          messageId: randomUUID(),
+          correlationId: event.metadata.correlationId,
+        });
+      } catch (error) {
+        if (this.isClosed || Date.now() >= deadline) {
+          this.logger.error(
+            { error, eventType: event.type, attempts: attempt },
+            "Failed to publish event",
+          );
+          return false;
+        }
+        this.logger.debug(
+          { error, eventType: event.type, attempt },
+          "Publish waiting for channel recovery",
+        );
+        await setTimeout(
+          Math.min(50 * Math.pow(2, attempt - 1), 1000, Math.max(deadline - Date.now(), 1)),
+        );
+      }
     }
   }
 
@@ -908,28 +1140,25 @@ export class EventBusService {
   async close(): Promise<void> {
     // Stop the consumer watchdog and any in-progress reconnection loop
     this.isClosed = true;
+    this.consumerRequested = false;
     this.stopWatchdog();
 
+    const channel = this.channel;
+
     // Cancel consumer if active
-    if (this.channel && this.consumerTag) {
+    if (channel && this.consumerTag && !this.closedChannels.has(channel)) {
       try {
-        await this.channel.cancel(this.consumerTag);
-        this.consumerTag = undefined;
+        await channel.cancel(this.consumerTag);
       } catch (error) {
         this.logger.error({ error }, "Error canceling consumer");
       }
     }
+    this.clearConsumer();
 
-    // Close channel
-    if (this.channel) {
-      try {
-        // Mark this channel as intentionally closed
-        intentionalChannelCloseMap.set(this.channel, true);
-        await this.channel.close();
-        this.channel = undefined;
-      } catch (error) {
-        this.logger.error({ error }, "Error closing channel");
-      }
+    // Close channel (marked intentional so it does not trigger a reconnect)
+    if (channel) {
+      await this.closeChannelQuietly(channel);
+      this.channel = undefined;
     }
 
     // Only close connection if this service owns it

@@ -335,7 +335,7 @@ test("EventBusService", async (t) => {
         assert.equal(closeEvents.length, 1);
     });
 
-    await t.test("ensureChannel() should restart the consumer when it was active", async (t) => {
+    await t.test("ensureChannel() should restart the consumer when the bus consumes", async (t) => {
         const service = new EventBusService(
             "test-exchange",
             "test-queue",
@@ -344,6 +344,7 @@ test("EventBusService", async (t) => {
         );
         service.subscribe("k", async () => {});
         const priv = service as unknown as Record<string, unknown>;
+        priv["consumerRequested"] = true;
         priv["consumerTag"] = "old-tag";
         priv["channel"] = { connection: { stream: { destroyed: true } } };
 
@@ -361,8 +362,8 @@ test("EventBusService", async (t) => {
         priv["connectionProvider"] = t.mock.fn(async () => connection);
 
         const consume = t.mock.method(
-            service as unknown as { consume: () => Promise<void> },
-            "consume",
+            service as unknown as { startConsumer: () => Promise<void> },
+            "startConsumer",
             async () => {},
         );
 
@@ -396,8 +397,8 @@ test("EventBusService", async (t) => {
         priv["connectionProvider"] = t.mock.fn(async () => connection);
 
         const consume = t.mock.method(
-            service as unknown as { consume: () => Promise<void> },
-            "consume",
+            service as unknown as { startConsumer: () => Promise<void> },
+            "startConsumer",
             async () => {},
         );
 
